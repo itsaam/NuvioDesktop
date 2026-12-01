@@ -22,7 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <clocale>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +52,7 @@ namespace {
 
 JavaVM *gVm = nullptr;
 constexpr double kMaxVolumePercent = 200.0;
+constexpr uint64_t kOverlayReplyTag = 0x6f766c79;  // 'ovly': overlay-add reply_userdata (high 32 bits)
 constexpr int kDirtyReportedSnapSkipTicks = 90;
 
 struct Player {
@@ -83,6 +86,15 @@ struct Player {
     cairo_surface_t *snapSurf = nullptr;      // buffer mpv's overlay points at
     cairo_surface_t *snapSurfPrev = nullptr;  // kept one push longer: mpv may
                                               // still sample it mid-frame
+    // overlay-add is issued async: a synchronous mpv_command blocks the GTK thread
+    // ~3.5ms per frame waiting on the busy playback core. mpv copies the pixels
+    // when the command EXECUTES, so a surface must not be freed while an add that
+    // points at it is still queued. Adds carry a sequence number, the event loop
+    // records completions, and overlayBarrier() (a synchronous no-op; mpv runs
+    // commands in order) drains the queue before any surface is freed.
+    std::atomic<uint64_t> overlaySeqIssued{0};
+    std::atomic<uint64_t> overlaySeqDone{0};
+    int64_t overlayAsyncAt = 0;
     bool snapInFlight = false;
     int snapWaitTicks = 0;  // watchdog: ticks spent waiting on the in-flight snapshot
     // Snapshot requests are generation-stamped: a watchdog reset (or teardown)
@@ -95,11 +107,6 @@ struct Player {
     int snapResets = 0;         // consecutive watchdog resets without a snapshot
     int snapStill = 0;          // consecutive snapshots identical to the last pushed one
     int snapSkip = 0;           // composite ticks left before the next request while still
-    long lastUiPos = -1;
-    long lastUiBuf = -1;
-    long lastUiVol = -1;
-    bool lastUiPaused = false;
-    bool lastUiLoading = false;
     bool overlayDirtyReported = false;
     std::string lastUpdateJs;
     // Controls-state payload buffering (macOS/Windows parity): the first
@@ -110,6 +117,16 @@ struct Player {
     // delivered): Kotlin dedups by structure and may never resend, so this is
     // also what restores the page after a web-process crash/reload.
     std::string pendingControlsJson;
+    std::mutex subtitleStyleMutex;
+    bool hasAppliedSubtitleStyle = false;
+    bool subtitleUseLibass = true;
+    bool subtitleBold = false;
+    double subtitleFontSize = 54.0;
+    int64_t subtitleRawPosition = 90;
+    std::string appliedSubtitleAssOverride;
+    std::string appliedSubtitleAssStyleOverride;
+    double appliedSubtitleScale = 1.0;
+    int64_t appliedSubtitlePosition = 90;
     std::atomic<bool> firstFrameShown{false};  // gates the loading-screen composite
     // Keyboard shortcuts render a small feedback toast in the page without
     // revealing the chrome, so they open the composite gate for a bounded
@@ -223,6 +240,34 @@ void gtkSync(std::function<void()> fn) {
     g_main_context_invoke(nullptr, syncTrampoline, &s);
     std::unique_lock<std::mutex> lock(s.m);
     s.cv.wait(lock, [&] { return s.done; });
+}
+
+// ---- X error handler -----------------------------------------------------
+// libmpv's X11 VO resets the process-wide X error handler to NULL (Xlib's
+// default, which exits on any X error) when it shuts down. Put the app's
+// handler back after each mpv instance is destroyed. Both steps run on the
+// GTK thread so a GDK error trap can't capture or undo the change.
+
+XErrorHandler gAppXErrorHandler = nullptr;
+std::once_flag gAppXErrorHandlerOnce;
+
+int ignoreXError(Display *, XErrorEvent *) { return 0; }
+
+void rememberAppXErrorHandler() {
+    std::call_once(gAppXErrorHandlerOnce, [] {
+        ensureGtk();
+        gtkSync([] {
+            // Xlib has no getter: swap in a no-op handler to read the current one.
+            XErrorHandler current = XSetErrorHandler(ignoreXError);
+            XSetErrorHandler(current);
+            gAppXErrorHandler = current;
+        });
+    });
+}
+
+void restoreAppXErrorHandler() {
+    if (!gAppXErrorHandler) return;
+    gtkSync([] { XSetErrorHandler(gAppXErrorHandler); });
 }
 
 // ---- small helpers -------------------------------------------------------
@@ -413,6 +458,20 @@ void setOverlayCursorHidden(Player *player, bool hidden) {
     NUVIO_LOG("overlay cursor %s", hidden ? "hidden" : "shown");
 }
 
+// Top-level ancestor of w (the root's direct child containing it), or 0 if w
+// is gone. Caller must hold an X error trap: w may belong to another client.
+Window x11ToplevelOf(Display *dpy, Window w) {
+    while (w) {
+        Window root = 0, parent = 0, *kids = nullptr;
+        unsigned int nkids = 0;
+        if (!XQueryTree(dpy, w, &root, &parent, &kids, &nkids)) return 0;
+        if (kids) XFree(kids);
+        if (parent == root || parent == 0) return w;
+        w = parent;
+    }
+    return 0;
+}
+
 // Give the overlay window real X input focus so the page's keydown handlers
 // run — the same position WKWebView (first responder) and WebView2 (SetFocus/
 // MoveFocus) hold on macOS/Windows. The overlay is composite-redirected but
@@ -423,20 +482,38 @@ void focusOverlay(Player *player) {
     GdkWindow *gw = gtk_widget_get_window(player->gtkWindow);
     if (!gw) return;
     Display *dpy = GDK_WINDOW_XDISPLAY(gw);
-    // Remember the previous focus owner (normally the AWT toplevel) so
-    // teardown can hand the keyboard back. Only on the first grab: re-grabs
-    // (fullscreen toggles, window refocus) must not save our own overlay.
-    if (!player->savedFocusXid) {
-        Window cur = 0;
-        int revert = 0;
-        XGetInputFocus(dpy, &cur, &revert);
-        if (cur != player->overlayXid && cur != None && cur != PointerRoot) {
-            player->savedFocusXid = cur;
+    GdkDisplay *gdpy = gdk_window_get_display(gw);
+    // Only move the keyboard within Nuvio, never take it from another app.
+    // XSetInputFocus bypasses the window manager, so on XWayland the
+    // compositor keeps showing the other app (e.g. a game on another monitor)
+    // as active while its keypresses land here (#729). This runs on every
+    // overlay creation, i.e. each new playback and auto-next episode, so only
+    // grab when X focus is already inside the Nuvio toplevel hosting the
+    // player. None/PointerRoot (e.g. a Wayland-native app is focused) count as
+    // "not ours". If skipped, the window focus listener re-grants focus once
+    // the user activates Nuvio.
+    Window cur = 0;
+    int revert = 0;
+    XGetInputFocus(dpy, &cur, &revert);
+    if (cur != player->overlayXid) {
+        bool ours = false;
+        if (cur != None && cur != PointerRoot) {
+            gdk_x11_display_error_trap_push(gdpy);
+            Window focusTop = x11ToplevelOf(dpy, cur);
+            ours = focusTop && focusTop == x11ToplevelOf(dpy, player->hostXid);
+            gdk_x11_display_error_trap_pop_ignored(gdpy);
         }
+        if (!ours) {
+            NUVIO_LOG("input focus 0x%lx is outside Nuvio; not grabbing", cur);
+            return;
+        }
+        // Remember the previous focus owner (normally the AWT toplevel) so
+        // teardown can hand the keyboard back. Only on the first grab:
+        // re-grabs (fullscreen toggles, window refocus) keep the original.
+        if (!player->savedFocusXid) player->savedFocusXid = cur;
     }
     // Route GTK-side key delivery to the webkit widget once the X events arrive.
     if (player->webview) gtk_widget_grab_focus(GTK_WIDGET(player->webview));
-    GdkDisplay *gdpy = gdk_window_get_display(gw);
     gdk_x11_display_error_trap_push(gdpy);
     XSetInputFocus(dpy, player->overlayXid, RevertToParent, CurrentTime);
     XFlush(dpy);
@@ -537,7 +614,26 @@ void onOverlayDestroyed(GtkWidget *, gpointer data) {
 
 // Free the snapshot buffers (safe to call with none allocated). Only after
 // overlay-remove or teardown — mpv's overlay points into snapSurf's data.
+bool overlayBusy(Player *player) {
+    return player->overlaySeqIssued.load() > player->overlaySeqDone.load();
+}
+
+void markOverlayDone(Player *player, uint64_t seq) {
+    uint64_t cur = player->overlaySeqDone.load();
+    while (cur < seq && !player->overlaySeqDone.compare_exchange_weak(cur, seq)) {}
+}
+
+// Block until every queued overlay-add has executed (and copied its pixels).
+void overlayBarrier(Player *player) {
+    if (!player->mpv || !overlayBusy(player)) return;
+    uint64_t issued = player->overlaySeqIssued.load();
+    const char *noop[] = {"ignore", nullptr};
+    mpv_command(player->mpv, noop);
+    markOverlayDone(player, issued);
+}
+
 void releaseSnapshots(Player *player) {
+    overlayBarrier(player);
     if (player->snapSurf) cairo_surface_destroy(player->snapSurf);
     if (player->snapSurfPrev) cairo_surface_destroy(player->snapSurfPrev);
     player->snapSurf = player->snapSurfPrev = nullptr;
@@ -625,6 +721,15 @@ void presentOverlaySurface(Player *player, cairo_surface_t *surf) {
     }
     player->snapStill = 0;
     player->snapSkip = 0;
+    if (overlayBusy(player)) {
+        if (g_get_monotonic_time() - player->overlayAsyncAt < 500000) {
+            // The previous add is still queued in mpv: drop this frame. The next
+            // capture differs from snapSurf, so it is pushed a tick later.
+            cairo_surface_destroy(surf);
+            return;
+        }
+        overlayBarrier(player);  // reply overdue: drain the queue synchronously
+    }
     char addr[32], sw[16], sh[16], sstride[16];
     snprintf(addr, sizeof addr, "&%zu",
              (size_t)(uintptr_t)cairo_image_surface_get_data(surf));
@@ -633,7 +738,12 @@ void presentOverlaySurface(Player *player, cairo_surface_t *surf) {
     snprintf(sstride, sizeof sstride, "%d", cairo_image_surface_get_stride(surf));
     const char *cmd[] = {"overlay-add", "0", "0", "0", addr, "0",
                          "bgra", sw, sh, sstride, nullptr};
-    mpv_command(player->mpv, cmd);
+    // No add is queued (checked above), so every earlier add has copied its
+    // pixels and snapSurfPrev can be freed below.
+    uint64_t seq = player->overlaySeqIssued.fetch_add(1) + 1;
+    player->overlayAsyncAt = g_get_monotonic_time();
+    if (mpv_command_async(player->mpv, (kOverlayReplyTag << 32) | (seq & 0xffffffffu), cmd) < 0)
+        markOverlayDone(player, seq);
     player->overlayPushed = true;
     if (player->snapSurfPrev) cairo_surface_destroy(player->snapSurfPrev);
     player->snapSurfPrev = player->snapSurf;
@@ -645,34 +755,6 @@ void presentOverlaySurface(Player *player, cairo_surface_t *surf) {
 // single window (XWayland won't alpha-blend sibling windows; mpv does the compose
 // that Core Animation / DWM do on macOS / Windows). Only runs while the chrome is
 // visible (plus a short fade-out grace) so normal watching pays nothing.
-bool drawOverlaySurface(Player *player) {
-    if (!player->webview || !player->gtkWindow || !player->overlayXid) return false;
-    GtkWidget *view = GTK_WIDGET(player->webview);
-    GdkWindow *ovGw = gtk_widget_get_window(player->gtkWindow);
-    if (!ovGw || !gtk_widget_get_realized(view)) return false;
-    XWindowAttributes wa;
-    if (!XGetWindowAttributes(GDK_WINDOW_XDISPLAY(ovGw), player->overlayXid, &wa) ||
-        wa.width <= 0 || wa.height <= 0) {
-        return false;
-    }
-    int scale = gdk_window_get_scale_factor(ovGw);
-    if (scale < 1) scale = 1;
-    GtkAllocation alloc;
-    gtk_widget_get_allocation(view, &alloc);
-    if (alloc.width * scale != wa.width || alloc.height * scale != wa.height) return true;
-    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, wa.width, wa.height);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return false;
-    }
-    cairo_surface_set_device_scale(surf, scale, scale);
-    cairo_t *cr = cairo_create(surf);
-    gtk_widget_draw(view, cr);
-    cairo_destroy(cr);
-    presentOverlaySurface(player, surf);
-    return true;
-}
-
 void compositeOverlay(Player *player) {
     if (!player->overlayXid || !player->mpv || !player->gtkWindow) return;
     GdkWindow *gw = gtk_widget_get_window(player->gtkWindow);
@@ -761,7 +843,7 @@ void compositeOverlay(Player *player) {
             player->snapCooldownTicks--;
         } else if (player->snapSkip > 0) {
             player->snapSkip--;
-        } else if (!drawOverlaySurface(player)) {
+        } else {
             player->snapInFlight = true;
             player->snapWaitTicks = 0;
             if (!player->snapCancel) player->snapCancel = g_cancellable_new();
@@ -855,7 +937,7 @@ std::string mpvGetStr(mpv_handle *mpv, const std::string &name) {
 
 // Build the formatted track list both the controls webview and the Kotlin
 // NativeMpvTrack decoder expect (macOS parity — mirrors tracksJsonForType):
-// [{"index":N,"id":"..","label":"..","language":"..","selected":bool,"forced":bool}]
+// [{"index":N,"id":"..","label":"..","language":"..","codec":"..","selected":bool,"forced":bool}]
 // (raw mpv track-list JSON does NOT match: id is an int, no index/label, lang!=language.)
 std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
     if (!mpv) return "[]";
@@ -903,7 +985,7 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
             extra += d;
         };
         if (isAudio) appendDetail(channels);
-        appendDetail(codec);
+        if (!isSub) appendDetail(codec);
         std::string label = extra.empty() ? base : base + " (" + extra + ")";
 
         if (!first) out += ",";
@@ -912,6 +994,7 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
              + ",\"id\":\"" + std::to_string(id) + "\""
              + ",\"label\":\"" + jsonEscape(label) + "\""
              + ",\"language\":\"" + jsonEscape(lang) + "\""
+             + ",\"codec\":\"" + jsonEscape(codec) + "\""
              + ",\"selected\":" + (selected ? "true" : "false")
              + ",\"forced\":" + (forced ? "true" : "false")
              + "}";
@@ -920,6 +1003,8 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
     out += "]";
     return out;
 }
+
+static void syncLinuxSubtitleTrackOverride(Player *p, bool force);
 
 gboolean pushPlayerUpdate(gpointer data) {
     auto *player = static_cast<Player *>(data);
@@ -955,18 +1040,7 @@ gboolean pushPlayerUpdate(gpointer data) {
     volumeLevel = std::max(0.0, std::min(kMaxVolumePercent / 100.0, volumeLevel));
     bool paused = mpvGetFlag(player->mpv, "pause");
     bool loading = playerLoading(player);
-    long posSec = (long)position;
-    long bufSec = (long)bufferedPosition;
-    long vol = (long)(volumeLevel * 1000);
-    if (posSec != player->lastUiPos || bufSec != player->lastUiBuf || vol != player->lastUiVol ||
-        paused != player->lastUiPaused || loading != player->lastUiLoading) {
-        player->lastUiPos = posSec;
-        player->lastUiBuf = bufSec;
-        player->lastUiVol = vol;
-        player->lastUiPaused = paused;
-        player->lastUiLoading = loading;
-        if (!player->overlayDirtyReported) wakeSnapshots(player);
-    }
+    syncLinuxSubtitleTrackOverride(player, false);
     std::string audioTracks = buildTracksJson(player->mpv, "audio");
     std::string subtitleTracks = buildTracksJson(player->mpv, "sub");
     char head[224];
@@ -1332,6 +1406,8 @@ gboolean createWebviewOnGtk(gpointer data) {
     // Grab the keyboard for the page from the start (macOS grabs first-responder
     // at creation, Windows MoveFocus()es on controller setup) — the page's own
     // keydown handler is the only keyboard path, there is no Kotlin fallback.
+    // No-op if another app has focus (e.g. an auto-next while the user is in
+    // a game); see focusOverlay.
     focusOverlay(player);
 
     // Adoption consumed the warm view — spawn the next one in the background
@@ -1579,6 +1655,15 @@ void runEventLoop(Player *player) {
         mpv_event *event = mpv_wait_event(player->mpv, 0.05);
         if (!event || event->event_id == MPV_EVENT_NONE) continue;
         switch (event->event_id) {
+            case MPV_EVENT_COMMAND_REPLY:
+                if ((event->reply_userdata >> 32) == kOverlayReplyTag) {
+                    // Rebuild the full sequence number from its low 32 bits.
+                    uint64_t issued = player->overlaySeqIssued.load();
+                    uint64_t seq = (issued & ~0xffffffffull) | (event->reply_userdata & 0xffffffffu);
+                    if (seq > issued) seq -= 0x100000000ull;
+                    markOverlayDone(player, seq);
+                }
+                break;
             case MPV_EVENT_LOG_MESSAGE: {
                 auto *msg = static_cast<mpv_event_log_message *>(event->data);
                 if (msg) NUVIO_LOG("mpv[%s] %s: %s", msg->level, msg->prefix, msg->text);
@@ -1607,6 +1692,56 @@ void runEventLoop(Player *player) {
     }
 }
 
+static void syncLinuxSubtitleTrackOverride(Player *p, bool force) {
+    if (!p || !p->mpv) return;
+    std::lock_guard<std::mutex> lock(p->subtitleStyleMutex);
+    if (!p->hasAppliedSubtitleStyle) return;
+    std::string codec = mpvGetStr(p->mpv, "current-tracks/sub/codec");
+    for (char &ch : codec) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    bool isAss = codec == "ass" || codec == "ssa";
+    double assScale = p->subtitleFontSize / 54.0;
+    std::string assOverride = !isAss
+        ? "no"
+        : (!p->subtitleUseLibass ? "force" : (std::abs(assScale - 1.0) <= 0.001 ? "no" : "scale"));
+    double effectiveScale = assOverride == "scale" ? assScale : 1.0;
+    int64_t effectivePosition = assOverride == "scale" ? 100 : p->subtitleRawPosition;
+    std::string styleOverride = assOverride == "force"
+        ? (p->subtitleBold ? "Bold=1" : "Bold=0")
+        : "";
+
+    bool overrideChanged = force || p->appliedSubtitleAssOverride != assOverride;
+    bool styleOverrideChanged = force || overrideChanged || p->appliedSubtitleAssStyleOverride != styleOverride;
+    bool scaleChanged = force || p->appliedSubtitleScale != effectiveScale;
+    bool positionChanged = force || p->appliedSubtitlePosition != effectivePosition;
+
+    if (overrideChanged) {
+        mpv_set_property_string(p->mpv, "sub-ass-override", assOverride.c_str());
+    }
+    if (styleOverrideChanged) {
+        const char *styleOverridesCommand[] = {
+            "change-list",
+            "sub-ass-style-overrides",
+            styleOverride.empty() ? "clr" : "set",
+            styleOverride.empty() ? "" : styleOverride.c_str(),
+            nullptr
+        };
+        mpv_command(p->mpv, styleOverridesCommand);
+    }
+    if (scaleChanged) {
+        mpvSetDouble(p->mpv, "sub-scale", effectiveScale);
+    }
+    if (positionChanged) {
+        std::string pos = std::to_string(effectivePosition);
+        mpv_set_property_string(p->mpv, "sub-pos", pos.c_str());
+    }
+    p->appliedSubtitleAssOverride = assOverride;
+    p->appliedSubtitleAssStyleOverride = styleOverride;
+    p->appliedSubtitleScale = effectiveScale;
+    p->appliedSubtitlePosition = effectivePosition;
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
@@ -1630,6 +1765,15 @@ extern "C" {
 // types once and canonically; the bridge thread's gtk_init then no-ops.
 // Approach from skoruppa's linux-webkitgtk branch (initGtkEarly).
 JNIEXPORT jboolean JNICALL NP(initGtkEarly)(JNIEnv *, jobject) {
+    const char *waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+    const char *sessionType = std::getenv("XDG_SESSION_TYPE");
+    if ((waylandDisplay && *waylandDisplay) ||
+        (sessionType && std::strcmp(sessionType, "wayland") == 0)) {
+        // Rootless XWayland leaves X11 windows un-reparented. AWT needs to know
+        // before it creates the first window, or its canvas can keep stale bounds.
+        setenv("_JAVA_AWT_WM_NONREPARENTING", "1", 0);
+    }
+
     // Same backend pin as gtkThreadMain: the controls overlay is driven with
     // X11/XComposite, so GTK must not come up on the Wayland backend here.
     gdk_set_allowed_backends("x11");
@@ -1646,13 +1790,14 @@ JNIEXPORT jlong JNICALL NP(create)(
     JNIEnv *env, jobject /*thiz*/, jlong hostViewPtr, jstring sourceUrl,
     jobjectArray headerLines, jboolean playWhenReady, jlong initialPositionMs,
     jstring controlsPageUrl, jint decoderPriority,
-    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jobject eventSink) {
+    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jboolean /*nvidiaRtxHdrEnabled*/, jobject eventSink) {
 
     // libmpv requires LC_NUMERIC=C (e.g. non-"C" locales with comma
     // decimals make mpv_create fail); the JVM uses java.util.Locale, so
     // this C-level change does not affect Java number formatting.
     setlocale(LC_NUMERIC, "C");
 
+    rememberAppXErrorHandler();
     auto *player = new Player();
     player->mpv = mpv_create();
     if (!player->mpv) {
@@ -1697,6 +1842,7 @@ JNIEXPORT jlong JNICALL NP(create)(
         mpv_set_option_string(m, "input-cursor", "no");
         mpv_set_option_string(m, "cursor-autohide", "no");
         mpv_set_option_string(m, "keep-open", "yes");
+        mpv_set_option_string(m, "sub-ass-override", "no");
         mpv_set_option_string(m, "volume-max", "200");
         mpv_set_option_string(m, "idle", "yes");
         mpv_set_option_string(m, "vo", "gpu");
@@ -1797,6 +1943,7 @@ JNIEXPORT jlong JNICALL NP(create)(
         }
         mpv_destroy(player->mpv);
         player->mpv = nullptr;
+        restoreAppXErrorHandler();
     }
     if (!player->mpv || initResult < 0) {
         delete player;
@@ -1859,6 +2006,7 @@ JNIEXPORT void JNICALL NP(dispose)(JNIEnv *env, jobject, jlong handle) {
     if (player->eventThread.joinable()) player->eventThread.join();
     if (player->eventSink) env->DeleteGlobalRef(player->eventSink);
     if (player->mpv) mpv_terminate_destroy(player->mpv);
+    restoreAppXErrorHandler();
     delete player;
 }
 
@@ -1876,11 +2024,13 @@ JNIEXPORT void JNICALL NP(seekTo)(JNIEnv *, jobject, jlong handle, jlong positio
     p->ended.store(false);
 }
 
+// Exact: mpv keeps relative seeks on keyframes by default, which can overshoot by
+// up to one GOP (often ~10 s).
 JNIEXPORT void JNICALL NP(seekBy)(JNIEnv *, jobject, jlong handle, jlong offsetMs) {
     Player *p = asPlayer(handle);
     if (!p) return;
     std::string delta = std::to_string(offsetMs / 1000.0);
-    const char *cmd[] = {"seek", delta.c_str(), "relative", nullptr};
+    const char *cmd[] = {"seek", delta.c_str(), "relative+exact", nullptr};
     mpv_command(p->mpv, cmd);
     p->ended.store(false);
 }
@@ -2067,7 +2217,17 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
     jboolean useLibass, jboolean stripSdh) {
     Player *p = asPlayer(handle);
     if (!p) return;
-    mpv_set_property_string(p->mpv, "sub-ass-override", "no");
+    double size = std::max(18.0, std::min(120.0, static_cast<double>(fontSize)));
+    int64_t position = std::max(0, std::min(150, static_cast<int>(subPos)));
+    {
+        std::lock_guard<std::mutex> lock(p->subtitleStyleMutex);
+        p->hasAppliedSubtitleStyle = true;
+        p->subtitleUseLibass = useLibass == JNI_TRUE;
+        p->subtitleBold = bold == JNI_TRUE;
+        p->subtitleFontSize = size;
+        p->subtitleRawPosition = position;
+    }
+    syncLinuxSubtitleTrackOverride(p, true);
     mpv_set_property_string(p->mpv, "sub-color", jstringToUtf8(env, textColor).c_str());
     mpv_set_property_string(p->mpv, "sub-border-color", jstringToUtf8(env, outlineColor).c_str());
     std::string background = jstringToUtf8(env, backgroundColor);
@@ -2078,10 +2238,7 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
     std::string border = std::to_string(outlineSize);
     mpv_set_property_string(p->mpv, "sub-border-size", border.c_str());
     mpv_set_property_string(p->mpv, "sub-bold", bold == JNI_TRUE ? "yes" : "no");
-    std::string size = std::to_string(fontSize);
-    mpv_set_property_string(p->mpv, "sub-font-size", size.c_str());
-    std::string pos = std::to_string(subPos);
-    mpv_set_property_string(p->mpv, "sub-pos", pos.c_str());
+    mpvSetDouble(p->mpv, "sub-font-size", size);
     // Strip captions written for deaf and hard-of-hearing viewers.
     mpv_set_property_string(p->mpv, "sub-filter-sdh", stripSdh == JNI_TRUE ? "yes" : "no");
     mpv_set_property_string(p->mpv, "sub-filter-sdh-harder", stripSdh == JNI_TRUE ? "yes" : "no");
@@ -2089,7 +2246,7 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
 
 JNIEXPORT void JNICALL NP(setSubtitleAppearance)(
     JNIEnv *env, jobject, jlong handle, jstring font, jstring fontsDir, jstring shadowColor,
-    jfloat shadowOffset) {
+    jfloat shadowOffset, jfloat shadowBlur) {
     Player *p = asPlayer(handle);
     if (!p) return;
     std::string dir = jstringToUtf8(env, fontsDir);
@@ -2098,6 +2255,8 @@ JNIEXPORT void JNICALL NP(setSubtitleAppearance)(
     mpv_set_property_string(p->mpv, "sub-shadow-color", jstringToUtf8(env, shadowColor).c_str());
     std::string offset = std::to_string(shadowOffset);
     mpv_set_property_string(p->mpv, "sub-shadow-offset", offset.c_str());
+    std::string blur = std::to_string(shadowBlur);
+    mpv_set_property_string(p->mpv, "sub-blur", blur.c_str());
 }
 
 // ---- Phase 2 stubs: webview controls / window chrome / focus ------------
@@ -2114,6 +2273,7 @@ JNIEXPORT void JNICALL NP(updateControls)(JNIEnv *env, jobject, jlong handle, js
 }
 // Re-grant the overlay X input focus (initial grab happens at webview
 // creation; Kotlin calls this on fullscreen changes and window refocus).
+// focusOverlay ignores it unless X focus is already inside Nuvio.
 JNIEXPORT void JNICALL NP(requestFocus)(JNIEnv *, jobject, jlong handle) {
     auto *player = reinterpret_cast<Player *>(handle);
     if (!player) return;

@@ -105,6 +105,7 @@ import com.nuvio.app.core.ui.PosterZoomAnchor
 import com.nuvio.app.core.ui.PosterZoomAnchorHolder
 import com.nuvio.app.core.ui.PosterZoomOverlayAction
 import com.nuvio.app.core.ui.desktopPageHorizontalPaddingForWidth
+import androidx.compose.foundation.gestures.Orientation
 import com.nuvio.app.core.ui.nuvioDesktopDragScroll
 import com.nuvio.app.core.ui.ScreenActivityEffect
 import com.nuvio.app.core.ui.TrackingListPickerDialog
@@ -446,6 +447,7 @@ fun MetaDetailsScreen(
         episodeImdbRatings = ImdbEpisodeRatingsRepository.getEpisodeRatings(
             imdbId = imdbId,
             tmdbId = tmdbId,
+            addonEpisodes = metaForRatings.videos.map { AddonEpisodeAirDate(it.season, it.episode, it.released) },
         )
     }
 
@@ -1340,6 +1342,7 @@ fun MetaDetailsScreen(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .nestedScroll(heroStretchState.nestedScrollConnection)
+                                    .nuvioDesktopDragScroll(listState, Orientation.Vertical)
                                     .zIndex(1f),
                             ) {
                                 if (useDesktopDetailLayout) {

@@ -131,11 +131,16 @@ class PlayerSourceFallbackTest {
     fun selectingTheSameSourceManuallyDisarmsPendingFallback() {
         val runtime = runtime()
         val key = runtime.sourcePlaybackKey
+        val generation = runtime.sourceSelectionGeneration
+        val pendingPreparation = Job()
+        runtime.pendingUsenetSelectionJob = pendingPreparation
 
         runtime.switchToSource(runtime.activeStream!!)
 
         assertNull(runtime.autoSelectedSourceUrl)
         assertFalse(runtime.isCurrentSourceFallback(key, failedUrl))
+        assertEquals(generation + 1, runtime.sourceSelectionGeneration)
+        assertFalse(pendingPreparation.isActive)
     }
 
     @Test
@@ -208,6 +213,34 @@ class PlayerSourceFallbackTest {
         val runtime = runtime()
         runtime.playerSettingsUiState = runtime.playerSettingsUiState.copy(streamAutoPlayMode = StreamAutoPlayMode.MANUAL)
 
+        assertFalse(runtime.tryFallbackToNextSourceAfterError("failed"))
+    }
+
+    @Test
+    fun theNextEpisodeAutoPlayPickedStartsTheFallbackOver() {
+        val runtime = runtime()
+        runtime.sourceFallbackAttempts = 2
+        runtime.sourceFallbackTriedKeys += "earlier episode"
+        val nextUrl = "https://example.com/next-episode.mkv"
+        runtime.activeSourceUrl = nextUrl
+
+        runtime.restartSourceFallback(nextUrl, PlayerSourceFallbackTried(keys = setOf("tried while resolving"), attempts = 1))
+
+        assertEquals(nextUrl, runtime.autoSelectedSourceUrl)
+        assertEquals(1, runtime.sourceFallbackAttempts)
+        assertEquals(setOf("tried while resolving"), runtime.sourceFallbackTriedKeys)
+    }
+
+    @Test
+    fun anEpisodeTheUserPickedHasNothingToFallBackFrom() {
+        val runtime = runtime()
+        val pickedUrl = "https://example.com/picked-episode.mkv"
+        runtime.activeSourceUrl = pickedUrl
+
+        runtime.restartSourceFallback(pickedUrl, autoSelection = null)
+
+        assertNull(runtime.autoSelectedSourceUrl)
+        assertEquals(0, runtime.sourceFallbackAttempts)
         assertFalse(runtime.tryFallbackToNextSourceAfterError("failed"))
     }
 
