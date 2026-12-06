@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
       tag: ${{ steps.release.outputs.version }}
       release_commit: ${{ steps.release.outputs.release_commit }}
       current_bump: ${{ steps.release.outputs.current_bump }}
@@ -631,6 +632,7 @@ jobs:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
       RELEASE_COMMIT: ${{ needs.metadata.outputs.release_commit }}
+      RELEASE_PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
 
     steps:
       - name: Download release artifacts
@@ -676,6 +678,9 @@ jobs:
             --title "${RELEASE_VERSION}"
             --notes-file release/release-notes.md
           )
+          if [[ "${RELEASE_PRERELEASE}" == "true" ]]; then
+            release_args+=(--prerelease)
+          fi
           if [[ "${RELEASE_MODE}" == "draft" ]]; then
             release_args+=(--draft)
           fi
