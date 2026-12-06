@@ -122,6 +122,15 @@ jobs:
             > release-notes.md
 
           if [[ ! -s release-notes.md ]]; then
+            ./scripts/generate-release-notes.sh \
+              --from "${PREVIOUS_BUMP}" \
+              --to "${CURRENT_BUMP}" \
+              --offline \
+              --exclude "${EXCLUDE_COMMITS}" \
+              > release-notes.md
+          fi
+
+          if [[ ! -s release-notes.md ]]; then
             echo "No desktop repository release-note commits were found." >&2
             exit 1
           fi
