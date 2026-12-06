@@ -44,6 +44,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download and verify published IPA
+        id: ipa
         run: |
           release_json="${RUNNER_TEMP}/release.json"
           gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > "${release_json}"
@@ -51,6 +52,18 @@ jobs:
           if [[ "$(jq -r '.draft' "${release_json}")" != "false" ]]; then
             echo "Release ${RELEASE_TAG} is not public." >&2
             exit 1
+          fi
+
+          if jq -e --arg tag "${RELEASE_TAG}" '
+            [.assets[].name] as $names |
+            (($names | index("Nuvio-macOS-arm64-\($tag).dmg")) != null and
+             ($names | index("Nuvio-Windows-x64-\($tag).msi")) != null and
+             ($names | index("SHA256SUMS.txt")) != null and
+             ($names | map(select(endswith(".ipa"))) | length) == 0)
+          ' "${release_json}" >/dev/null; then
+            echo "Desktop-only release ${RELEASE_TAG}; no sideload IPA to update."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
           fi
 
           mapfile -t ipa_names < <(jq -r '.assets[] | select(.name | endswith(".ipa")) | .name' "${release_json}")
@@ -82,6 +95,7 @@ jobs:
           fi
 
       - name: Update sideload sources
+        if: steps.ipa.outputs.skip != 'true'
         run: |
           release_json="${RUNNER_TEMP}/release.json"
           release_notes="${RUNNER_TEMP}/release-notes.md"
@@ -110,6 +124,7 @@ jobs:
           done
 
       - name: Commit sideload sources
+        if: steps.ipa.outputs.skip != 'true'
         run: |
           if [[ -z "$(git status --porcelain -- store.json store-beta.json)" ]]; then
             echo "Sideload sources are already current for ${RELEASE_VERSION}."
