@@ -8,6 +8,6 @@ internal actual object AutoSkipExclusionStorage {
     private fun key(profileId: Int): String = ProfileScopedKey.of("auto_skip_exclusions", profileId)
 
     actual fun load(profileId: Int): String? = store.getString(key(profileId))
-    actual fun save(profileId: Int, payload: String) = store.putString(key(profileId), payload)
-    actual fun remove(profileId: Int) = store.remove(key(profileId))
+    actual fun save(profileId: Int, payload: String) = store.putStringOrThrow(key(profileId), payload)
+    actual fun remove(profileId: Int) = store.putStringOrThrow(key(profileId), null)
 }

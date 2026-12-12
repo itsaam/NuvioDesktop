@@ -9,6 +9,15 @@ import kotlin.test.assertTrue
 
 class NativePlayerErrorsTest {
     @Test
+    fun audioFailureOffersVideoOnlyOnceAndStillReportsRetryErrors() {
+        val message = mpvEndFileErrorMessage(-14, null)
+        assertEquals("[audio-drm] $message", mpvEventErrorMessage("mpvEndFileAudioError", -14, null, false))
+        assertEquals(message, mpvEventErrorMessage("mpvEndFileAudioError", -14, null, true))
+        assertEquals(message, mpvEventErrorMessage("mpvEndFileError", -14, null, false))
+        assertNull(mpvEventErrorMessage("pause", 1, null, false))
+    }
+
+    @Test
     fun namesLoadingFailedForErrorThirteen() {
         assertEquals("loading failed", mpvErrorText(-13))
         assertEquals("mpv error -99", mpvErrorText(-99))

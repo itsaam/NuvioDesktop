@@ -1,5 +1,6 @@
 package com.nuvio.app.core.storage
 
+import co.touchlab.kermit.Logger
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.file.Files
@@ -12,6 +13,7 @@ import kotlin.io.path.exists
 
 internal object DesktopStorage {
     private val json = Json { ignoreUnknownKeys = true }
+    private val log = Logger.withTag("DesktopStorage")
     private val stores = mutableMapOf<String, Store>()
 
     val rootDir: Path by lazy {
@@ -80,7 +82,7 @@ internal object DesktopStorage {
         private val file: Path,
     ) {
         private val lock = Any()
-        private val properties = Properties()
+        private var properties = Properties()
         private var loaded = false
 
         fun contains(key: String): Boolean = synchronized(lock) {
@@ -101,6 +103,15 @@ internal object DesktopStorage {
                 properties.setProperty(key, value) != value
             }
             if (changed) persist()
+        }
+
+        fun putStringOrThrow(key: String, value: String?) = synchronized(lock) {
+            ensureLoaded()
+            if (properties.getProperty(key) == value) return@synchronized
+            val next = Properties().apply { putAll(properties) }
+            if (value == null) next.remove(key) else next.setProperty(key, value)
+            write(next)
+            properties = next
         }
 
         fun getBoolean(key: String): Boolean? =
@@ -165,9 +176,15 @@ internal object DesktopStorage {
         }
 
         private fun persist() {
-            Files.createDirectories(file.parent)
-            Files.newOutputStream(file).use { output ->
-                properties.store(output, "Nuvio desktop preferences")
+            runCatching { write(properties) }
+                .onFailure { error -> log.w(error) { "could not save ${file.fileName}" } }
+        }
+
+        private fun write(values: Properties) {
+            DesktopCache.writeAtomically(file) { pending ->
+                Files.newOutputStream(pending).use { output ->
+                    values.store(output, "Nuvio desktop preferences")
+                }
             }
         }
     }
