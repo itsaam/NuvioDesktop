@@ -63,6 +63,8 @@ typedef struct mpv_event_end_file {
     int error;
 } mpv_event_end_file;
 
+constexpr int MPV_LOG_LEVEL_ERROR = 20;
+
 typedef struct mpv_event_log_message {
     const char *prefix;
     const char *level;
