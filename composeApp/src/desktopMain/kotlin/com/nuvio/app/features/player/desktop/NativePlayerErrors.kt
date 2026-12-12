@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.desktop
 
+import com.nuvio.app.features.player.AUDIO_DRM_ERROR_PREFIX
 import com.nuvio.app.features.player.httpStatusExplanationText
 import com.nuvio.app.features.player.mpvErrorMessage
 import com.nuvio.app.features.player.mpvHttpStatusCode
@@ -19,6 +20,13 @@ internal fun mpvErrorText(code: Int): String = when (code) {
     -19 -> "operation not implemented"
     -20 -> "something happened"
     else -> "mpv error $code"
+}
+
+internal fun mpvEventErrorMessage(type: String, errorCode: Int, logLine: String?, audioDisabled: Boolean): String? {
+    val audioError = type == "mpvEndFileAudioError"
+    if (!audioError && type != "mpvEndFileError") return null
+    val message = mpvEndFileErrorMessage(errorCode, logLine)
+    return if (audioError && !audioDisabled) AUDIO_DRM_ERROR_PREFIX + message else message
 }
 
 internal fun mpvEndFileErrorMessage(errorCode: Int, logLine: String?): String {

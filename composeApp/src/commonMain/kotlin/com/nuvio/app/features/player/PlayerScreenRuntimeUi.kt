@@ -68,7 +68,7 @@ import org.jetbrains.compose.resources.stringResource
 
 private val playerControlsLog = Logger.withTag("PlayerControls")
 
-private const val AUDIO_DRM_ERROR_PREFIX = "[audio-drm] "
+internal const val AUDIO_DRM_ERROR_PREFIX = "[audio-drm] "
 
 @Composable
 internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(

@@ -137,12 +137,9 @@ internal class NativePlayerController(
         return object : NativePlayerEventSink {
             override fun onPlayerEvent(type: String, value: Double) {
                 val logLine = errorLog.logLine()
-                val errorMessage = if (type == "mpvEndFileError") {
-                    mpvEndFileErrorMessage(value.toInt(), logLine).also { message ->
-                        log.w { "mpv_error code=${value.toInt()} source=${source.sourceUrl.toPlaybackLogKey()} message=${message.replace('\n', ' ')}" }
-                    }
-                } else {
-                    null
+                val errorMessage = mpvEventErrorMessage(type, value.toInt(), logLine, source.disableAudio)
+                if (errorMessage != null) {
+                    log.w { "mpv_error code=${value.toInt()} source=${source.sourceUrl.toPlaybackLogKey()} message=${errorMessage.replace('\n', ' ')}" }
                 }
                 SwingUtilities.invokeLater {
                     if (errorMessage != null) {
