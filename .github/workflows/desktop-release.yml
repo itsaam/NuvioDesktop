@@ -1,6 +1,9 @@
 name: Build Desktop Release
 
 on:
+  push:
+    branches: [Dev]
+    paths: [composeApp/Configuration/DesktopVersion.properties]
   workflow_dispatch:
     inputs:
       mode:
@@ -37,7 +40,8 @@ concurrency:
 
 jobs:
   metadata:
-    name: ${{ inputs.mode }} ${{ inputs.target }} desktop release
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'itsaam/NuvioDesktop'
+    name: ${{ inputs.mode || 'publish' }} ${{ inputs.target || 'all' }} desktop release
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -70,8 +74,8 @@ jobs:
           CURRENT_BUMP: ${{ steps.release.outputs.current_bump }}
           RELEASE_COMMIT: ${{ steps.release.outputs.release_commit }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
-          RELEASE_MODE: ${{ inputs.mode }}
-          RELEASE_TARGET: ${{ inputs.target }}
+          RELEASE_MODE: ${{ inputs.mode || 'publish' }}
+          RELEASE_TARGET: ${{ inputs.target || 'all' }}
         run: |
           if [[ "${RELEASE_REF_TYPE}" != "branch" ]]; then
             echo "Releases must be dispatched from a branch, not ${RELEASE_REF_TYPE}." >&2
@@ -152,7 +156,7 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }}
-    if: inputs.mode != 'dry-run' && (inputs.target == 'all' || inputs.target == 'macos')
+    if: github.event_name == 'push' || (inputs.mode != 'dry-run' && (inputs.target == 'all' || inputs.target == 'macos'))
     needs: metadata
     runs-on: ${{ matrix.runner }}
     environment: desktop-release
@@ -370,7 +374,7 @@ jobs:
 
   windows:
     name: Windows x64
-    if: inputs.mode != 'dry-run' && (inputs.target == 'all' || inputs.target == 'windows')
+    if: github.event_name == 'push' || (inputs.mode != 'dry-run' && (inputs.target == 'all' || inputs.target == 'windows'))
     needs: metadata
     runs-on: windows-2022
     environment: desktop-release
@@ -628,8 +632,8 @@ jobs:
           retention-days: 14
 
   release:
-    name: Create ${{ inputs.mode }} release
-    if: inputs.mode != 'build-only' && inputs.mode != 'dry-run' && inputs.target == 'all'
+    name: Create ${{ inputs.mode || 'publish' }} release
+    if: github.event_name == 'push' || ((inputs.mode == 'draft' || inputs.mode == 'publish') && inputs.target == 'all')
     needs:
       - metadata
       - macos
@@ -637,7 +641,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_MODE: ${{ inputs.mode || 'publish' }}
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
       RELEASE_COMMIT: ${{ needs.metadata.outputs.release_commit }}
