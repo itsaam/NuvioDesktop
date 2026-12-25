@@ -73,7 +73,7 @@ internal class EpisodeSearchIndex(episodesBySeason: Map<Int, List<MetaVideo>>) {
 }
 
 /** Lowercase words without accents or punctuation, so typed titles match however they are written. */
-private fun String.searchWords(): List<String> =
+internal fun String.searchWords(): List<String> =
     UsenetText.decomposed(lowercase())
         .filterNot { it.category == CharCategory.NON_SPACING_MARK || it == '\'' || it == '’' }
         .map { if (it.isLetterOrDigit()) it else ' ' }
