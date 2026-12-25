@@ -77,7 +77,7 @@ internal fun PlayerScreenRuntime.showErrorUnlessSourceFallback(message: String?)
  * Returns `true` when a fallback was started and the error must not be shown yet.
  */
 internal fun PlayerScreenRuntime.tryNextUsenetReleaseAfterError(message: String?): Boolean {
-    if (usenetFallbackJob?.isActive == true) return true
+    if (sourceReplacementInProgress) return true
     val failedUrl = activeSourceUrl
     if (!UsenetPlayback.failedForGood(failedUrl)) return false
     val session = usenetFallbackSession?.takeIf { it.ownsPlayback(failedUrl) }
@@ -123,6 +123,7 @@ internal fun PlayerScreenRuntime.tryFallbackToNextSourceAfterError(message: Stri
         sourceFallbackJob?.cancel()
         return false
     }
+    if (sourceReplacementInProgress) return true
     val settings = playerSettingsUiState
     if (!settings.streamAutoPlayFallbackActive) return false
     if (!isIos && !isDesktop && settings.autoSwitchPlaybackEngineOnError) return false
