@@ -859,12 +859,12 @@ object TmdbMetadataService {
         }
 
         if (episodeMap.isNotEmpty()) {
+            val matches = matchTmdbEpisodes(meta.videos, episodeMap)
+            val seasonPosters = episodeMap.entries.groupBy({ it.key.first }, { it.value.seasonPoster })
+                .mapValues { (_, posters) -> posters.firstNotNullOfOrNull { it } }
             updated = updated.copy(
                 videos = meta.videos.map { video ->
-                    val key = video.season?.let { season ->
-                        video.episode?.let { episode -> season to episode }
-                    }
-                    val enrichmentForEpisode = key?.let(episodeMap::get)
+                    val enrichmentForEpisode = matches[video]
                     if (enrichmentForEpisode == null) {
                         video
                     } else {
@@ -889,7 +889,7 @@ object TmdbMetadataService {
                                 video.thumbnail
                             },
                             seasonPoster = if (settings.useSeasonPosters) {
-                                enrichmentForEpisode.seasonPoster ?: video.seasonPoster
+                                video.season?.let(seasonPosters::get) ?: video.seasonPoster
                             } else {
                                 video.seasonPoster
                             },
