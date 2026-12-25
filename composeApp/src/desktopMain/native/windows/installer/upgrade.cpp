@@ -2,7 +2,11 @@
 #include <msiquery.h>
 
 namespace {
-constexpr wchar_t productKey[] = L"SOFTWARE\\Nuvio Media\\Nuvio";
+// jpackage registers installs under the vendor, which differs between upstream and this fork.
+constexpr const wchar_t* productKeys[] = {
+    L"SOFTWARE\\Nuvio Media\\Nuvio",
+    L"SOFTWARE\\itsaam\\Nuvio",
+};
 constexpr wchar_t cleanupValue[] = L"RM_RF48431AECBD69377EA800D62616352F20";
 
 LSTATUS disableCleanup(HKEY product, const wchar_t* version) {
@@ -19,7 +23,7 @@ LSTATUS disableCleanup(HKEY product, const wchar_t* version) {
     return result;
 }
 
-LSTATUS disableLegacyCleanup() {
+LSTATUS disableLegacyCleanup(const wchar_t* productKey) {
     HKEY product;
     auto result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, productKey, 0, KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &product);
     if (result == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
@@ -39,6 +43,14 @@ LSTATUS disableLegacyCleanup() {
     }
     RegCloseKey(product);
     return result;
+}
+
+LSTATUS disableLegacyCleanup() {
+    for (const auto* productKey : productKeys) {
+        const auto result = disableLegacyCleanup(productKey);
+        if (result != ERROR_SUCCESS) return result;
+    }
+    return ERROR_SUCCESS;
 }
 }
 
