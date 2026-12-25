@@ -110,6 +110,8 @@ data class MetaVideo(
     val imdbId: String? = null,
     val imdbSeason: Int? = null,
     val imdbEpisode: Int? = null,
+    /** The addon's title, when a translated one replaced it, so that search finds both. */
+    val originalTitle: String? = null,
 )
 
 data class MetaDetailsUiState(

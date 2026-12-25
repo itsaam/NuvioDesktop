@@ -1667,6 +1667,10 @@
     <string name="details_actions_menu_label">Plus d’actions</string>
     <string name="details_check_connection">Vérifiez votre connexion Wi-Fi ou données mobiles et réessayez.</string>
     <string name="details_director">Réalisateur</string>
+    <string name="details_episode_search">Rechercher un épisode</string>
+    <string name="details_episode_search_placeholder">Titre ou numéro de l’épisode</string>
+    <string name="details_episode_search_close">Fermer la recherche d’épisodes</string>
+    <string name="details_episode_search_empty">Aucun épisode trouvé</string>
     <string name="details_failed_to_load">Échec du chargement.</string>
     <string name="details_more_like_this">Similaires</string>
     <string name="detail_more_like_this_powered_by_tmdb">Données fournies par TMDB</string>

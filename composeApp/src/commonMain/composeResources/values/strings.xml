@@ -1755,6 +1755,10 @@
     <string name="details_actions_menu_label">More actions</string>
     <string name="details_check_connection">Check your Wi-Fi or mobile data connection and try again.</string>
     <string name="details_director">Director</string>
+    <string name="details_episode_search">Search episodes</string>
+    <string name="details_episode_search_placeholder">Episode title or number</string>
+    <string name="details_episode_search_close">Close episode search</string>
+    <string name="details_episode_search_empty">No episodes found</string>
     <string name="details_failed_to_load">Failed to load</string>
     <string name="details_more_like_this">More Like This</string>
     <string name="detail_more_like_this_powered_by_tmdb">Powered by TMDB</string>

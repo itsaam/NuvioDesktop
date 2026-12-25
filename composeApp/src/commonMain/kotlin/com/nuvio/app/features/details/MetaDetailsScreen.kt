@@ -769,6 +769,8 @@ fun MetaDetailsScreen(
                 var selectedEpisodeListSeason by rememberSaveable(meta.id) {
                     mutableStateOf<Int?>(null)
                 }
+                var episodeSearchQuery by rememberSaveable(meta.id) { mutableStateOf<String?>(null) }
+                val episodeSearch = rememberEpisodeSearch(meta, episodeSearchQuery) { episodeSearchQuery = it }
                 val defaultEpisodeListSeason = (focusedSeason ?: seriesAction?.seasonNumber)
                     ?.takeIf { it in episodeListGroupedEpisodes }
                     ?: episodeListSeasons.firstOrNull()
@@ -1232,7 +1234,9 @@ fun MetaDetailsScreen(
                     val episodeSectionIndex = sectionGroups.indexOfFirst { group ->
                         group.sections.any { it.key == MetaScreenSectionKey.EPISODES }
                     }
-                    val focusedItemIndex = if (focusedEpisode != null && episodeSectionIndex >= 0) {
+                    val focusedItemIndex = if (
+                        focusedEpisode != null && episodeSearch?.results == null && episodeSectionIndex >= 0
+                    ) {
                         val sectionIndex = episodeSectionIndex + 1
                         if (sectionSettings.episodeCardStyle == MetaEpisodeCardStyle.List) {
                             episodeListGroupedEpisodes[currentEpisodeListSeason]
@@ -1508,6 +1512,7 @@ fun MetaDetailsScreen(
                                         episodeListCurrentSeason = currentEpisodeListSeason,
                                         selectedEpisodeSeason = selectedEpisodeListSeason,
                                         onEpisodeListSeasonSelect = { selectedEpisodeListSeason = it },
+                                        episodeSearch = episodeSearch,
                                         onRetryComments = {
                                             detailsScope.launch {
                                                 isCommentsLoading = true
@@ -1681,6 +1686,7 @@ fun MetaDetailsScreen(
                                         episodeListCurrentSeason = currentEpisodeListSeason,
                                         selectedEpisodeSeason = selectedEpisodeListSeason,
                                         onEpisodeListSeasonSelect = { selectedEpisodeListSeason = it },
+                                        episodeSearch = episodeSearch,
                                         onRetryComments = {
                                             detailsScope.launch {
                                                 isCommentsLoading = true
@@ -2510,6 +2516,7 @@ private fun LazyListScope.configuredMetaSectionItems(
     episodeListCurrentSeason: Int?,
     selectedEpisodeSeason: Int?,
     onEpisodeListSeasonSelect: (Int) -> Unit,
+    episodeSearch: EpisodeSearch?,
     onRetryComments: () -> Unit,
     onLoadMoreComments: () -> Unit,
     onCommentClick: (TraktCommentReview) -> Unit,
@@ -2559,6 +2566,7 @@ private fun LazyListScope.configuredMetaSectionItems(
                     preferredEpisodeNumber = preferredEpisodeNumber,
                     selectedEpisodeSeason = selectedEpisodeSeason,
                     onEpisodeSeasonSelect = onEpisodeListSeasonSelect,
+                    episodeSearch = episodeSearch,
                     focusedEpisode = focusedEpisode,
                     hasProductionSection = hasProductionSection,
                     hasTrailersSection = hasTrailersSection,
@@ -2598,8 +2606,9 @@ private fun LazyListScope.configuredMetaSectionItems(
 
     fun addLazyEpisodeListItems(key: String) {
         val currentSeason = episodeListCurrentSeason ?: return
-        val episodes = episodeListGroupedEpisodes[currentSeason].orEmpty()
-        if (episodes.isEmpty()) return
+        val searchResults = episodeSearch?.results
+        val episodes = searchResults ?: episodeListGroupedEpisodes[currentSeason].orEmpty()
+        if (episodes.isEmpty() && searchResults == null) return
 
         item(
             key = "$key-header",
@@ -2616,6 +2625,7 @@ private fun LazyListScope.configuredMetaSectionItems(
                     seasons = episodeListSeasons,
                     currentSeason = currentSeason,
                     horizontalScrollPadding = contentHorizontalPadding,
+                    episodeSearch = episodeSearch,
                     onSeasonSelect = onEpisodeListSeasonSelect,
                     onSeasonLongPress = onSeasonLongPress,
                 )
@@ -2624,7 +2634,7 @@ private fun LazyListScope.configuredMetaSectionItems(
         itemsIndexed(
             items = episodes,
             key = { index, episode ->
-                "$key-episode-$currentSeason-${episode.episode}-${episode.id}-$index"
+                "$key-episode-${episode.season ?: currentSeason}-${episode.episode}-${episode.id}-$index"
             },
             contentType = { _, _ -> "detail-episode" },
         ) { index, episode ->
@@ -2745,6 +2755,7 @@ private fun ConfiguredMetaSections(
     preferredEpisodeNumber: Int?,
     selectedEpisodeSeason: Int?,
     onEpisodeSeasonSelect: (Int) -> Unit,
+    episodeSearch: EpisodeSearch?,
     focusedEpisode: MetaVideo?,
     hasProductionSection: Boolean,
     hasTrailersSection: Boolean,
@@ -2859,6 +2870,7 @@ private fun ConfiguredMetaSections(
                         preferredSeasonNumber = preferredEpisodeSeasonNumber,
                         preferredEpisodeNumber = preferredEpisodeNumber,
                         onSeasonSelect = onEpisodeSeasonSelect,
+                        episodeSearch = episodeSearch,
                         focusedEpisode = focusedEpisode,
                         episodeCardStyle = settings.episodeCardStyle,
                         progressByVideoId = progressByVideoId,

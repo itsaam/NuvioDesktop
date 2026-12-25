@@ -874,6 +874,9 @@ object TmdbMetadataService {
                             } else {
                                 video.title
                             },
+                            originalTitle = video.originalTitle ?: video.title.takeIf {
+                                settings.useEpisodes && enrichmentForEpisode.title != null
+                            },
                             overview = if (settings.useEpisodes) {
                                 enrichmentForEpisode.overview ?: video.overview
                             } else {
